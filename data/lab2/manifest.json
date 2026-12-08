@@ -1,0 +1,186 @@
+{
+  "version": "lab2-stage-b-1",
+  "seed": 20261117,
+  "items": [
+    {
+      "submission_id": "sub-00-0",
+      "family_id": "family-00",
+      "origin": "synthetic-original",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-00-1",
+      "family_id": "family-00",
+      "origin": "synthetic-derived",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-00-2",
+      "family_id": "family-00",
+      "origin": "synthetic-derived",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-01-0",
+      "family_id": "family-01",
+      "origin": "synthetic-original",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-01-1",
+      "family_id": "family-01",
+      "origin": "synthetic-derived",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-01-2",
+      "family_id": "family-01",
+      "origin": "synthetic-derived",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-02-0",
+      "family_id": "family-02",
+      "origin": "synthetic-original",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-02-1",
+      "family_id": "family-02",
+      "origin": "synthetic-derived",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-02-2",
+      "family_id": "family-02",
+      "origin": "synthetic-derived",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-03-0",
+      "family_id": "family-03",
+      "origin": "synthetic-original",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-03-1",
+      "family_id": "family-03",
+      "origin": "synthetic-derived",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-03-2",
+      "family_id": "family-03",
+      "origin": "synthetic-derived",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-04-0",
+      "family_id": "family-04",
+      "origin": "synthetic-original",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-04-1",
+      "family_id": "family-04",
+      "origin": "synthetic-derived",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-04-2",
+      "family_id": "family-04",
+      "origin": "synthetic-derived",
+      "split": "dev"
+    },
+    {
+      "submission_id": "sub-05-0",
+      "family_id": "family-05",
+      "origin": "synthetic-original",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-05-1",
+      "family_id": "family-05",
+      "origin": "synthetic-derived",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-05-2",
+      "family_id": "family-05",
+      "origin": "synthetic-derived",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-06-0",
+      "family_id": "family-06",
+      "origin": "synthetic-original",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-06-1",
+      "family_id": "family-06",
+      "origin": "synthetic-derived",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-06-2",
+      "family_id": "family-06",
+      "origin": "synthetic-derived",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-07-0",
+      "family_id": "family-07",
+      "origin": "synthetic-original",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-07-1",
+      "family_id": "family-07",
+      "origin": "synthetic-derived",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-07-2",
+      "family_id": "family-07",
+      "origin": "synthetic-derived",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-08-0",
+      "family_id": "family-08",
+      "origin": "synthetic-original",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-08-1",
+      "family_id": "family-08",
+      "origin": "synthetic-derived",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-08-2",
+      "family_id": "family-08",
+      "origin": "synthetic-derived",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-09-0",
+      "family_id": "family-09",
+      "origin": "synthetic-original",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-09-1",
+      "family_id": "family-09",
+      "origin": "synthetic-derived",
+      "split": "test"
+    },
+    {
+      "submission_id": "sub-09-2",
+      "family_id": "family-09",
+      "origin": "synthetic-derived",
+      "split": "test"
+    }
+  ]
+}

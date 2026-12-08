@@ -15,7 +15,6 @@ class IntakeIssue:
 
 
 class IntakeError(Exception):
-    """Base class for expected intake failures."""
 
     def __init__(self, issue: IntakeIssue) -> None:
         super().__init__(issue.message)

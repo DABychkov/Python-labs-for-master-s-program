@@ -19,6 +19,9 @@
 - `extract_ast_features`: `ast.parse`, `NameNormalizer` (`Name`, `arg`, `FunctionDef`/`AsyncFunctionDef`/`ClassDef`), `_freeze_ast` без позиций;
 - `compare_submissions`: проверка `assignment_id`, `template_evidence`, token - `_jaccard`, ast - `_structure_similarity`, `_similarity_evidence`, `same_student`;
 - `top_k_similar`: фильтр self/другого задания, сортировка с `None` в конце (исправил `score or -1.0` - `score if score is not None else -1.0`).
+- ЛР 2 этап Б: `experiments.py` — генератор корпуса 30/40 с family-split, `evaluate_corpus` (порог на dev, метрики на test), динамический `_error_analysis` (FP/FN + типовые случаи), `_interpret_result`, `profile_corpus` (wall time/peak memory, `environment`, `report_version`), `_profile_optimization` (cProfile до/после, `score_invariant`).
+- Проверил FP/FN на test, пометку при нуле ошибок, отсутствие утечки family между split, неизменность score при оптимизации.
+
 
 ## Помощь ИИ
 
@@ -32,8 +35,10 @@
 - Черновики тестов этапа Б
 - Черновики `CodeFeatures`/`AstFeatures`/`SimilarityResult`, `_jaccard`, `_freeze_ast`, `_similarity_evidence`.
 - Подсказки по `tokenize.generate_tokens(io.StringIO(...).readline)`, `ast.NodeTransformer`, `visit_FunctionDef`/`visit_ClassDef`, `frozenset(zip(...))`.
-- Черновики тестов ЛР 2.
+- Черновики тестов ЛР 2 .
 - Объяснения `score or -1.0` (баг для `0.0`), `same_student`, ограничений нормализации
+- Черновики `_profile_optimization` (cProfile, tracemalloc, score_checksum), `_environment` (platform, sys), `_error_analysis` (поиск FP/FN, типовые случаи, интерпретации), `_interpret_result`.
+
 
 ## Проверено вручную
 
@@ -42,5 +47,6 @@
 - «Битая строка не останавливает импорт» — интеграционный тест + ручной файл.
 - «Конфликт не перезаписывает» — `raise` до `save`, тест `count == 1`.
 - «Вход не изменяется» — `deepcopy` + `raw == before`.
-- Этап Б: `python -m pytest tests/test_analysis.py -v` — 15 passed;
-- ЛР 2: `python -m pytest tests/test_similarity.py -v` — 14 passed.
+- ЛР 1 Этап Б: `python -m pytest tests/test_analysis.py -v` — 15 passed;
+- ЛР 2 этап А: `python -m pytest tests/test_similarity.py -v` — 13 passed.
+- ЛР 2 этап Б: `python -m pytest tests/test_experiments.py -v` — 6 passed; корпус 30/40 сгенерирован с seed `20261117`, `evaluate` даёт F1 0.857 для token и 1.0 для AST, `profile` — wall time 147.51 ms до и 83.51 ms после оптимизации, `score_invariant=true`.

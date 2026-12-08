@@ -132,26 +132,25 @@ def compare_submissions(
     if left.assignment_id != right.assignment_id:
         raise ValueError("submissions must belong to the same assignment")
 
-    template_lines_left = extract_code_features(
-        left.code, assignment.allowed_templates
-    ).template_lines
-    template_lines_right = extract_code_features(
-        right.code, assignment.allowed_templates
-    ).template_lines
+    left_code_features = extract_code_features(left.code, assignment.allowed_templates)
+    right_code_features = extract_code_features(right.code, assignment.allowed_templates)
     template_evidence = _template_evidence(
-        left, right, template_lines_left, template_lines_right
+        left,
+        right,
+        left_code_features.template_lines,
+        right_code_features.template_lines,
     )
     template_only = bool(template_evidence)
 
     if method == "token":
-        left_features = extract_code_features(left.code, assignment.allowed_templates)
-        right_features = extract_code_features(right.code, assignment.allowed_templates)
-        if left_features.token_error or right_features.token_error:
-            error = left_features.token_error or right_features.token_error
+        if left_code_features.token_error or right_code_features.token_error:
+            error = left_code_features.token_error or right_code_features.token_error
             return _insufficient_result(
                 left, right, method, template_only, template_evidence, error
             )
-        score = _jaccard(left_features.token_trigrams, right_features.token_trigrams)
+        score = _jaccard(
+            left_code_features.token_trigrams, right_code_features.token_trigrams
+        )
     elif method == "ast":
         left_features = extract_ast_features(left.code)
         right_features = extract_ast_features(right.code)

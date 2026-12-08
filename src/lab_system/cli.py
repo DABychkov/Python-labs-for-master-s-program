@@ -13,7 +13,6 @@ from .service import IntakeService
 
 
 def import_jsonl(path: Path, service: IntakeService) -> dict[str, object]:
-    """Import every line and return a machine-readable report."""
     report: dict[str, object] = {
         "accepted": 0,
         "duplicate": 0,

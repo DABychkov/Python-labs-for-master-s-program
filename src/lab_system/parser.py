@@ -24,7 +24,6 @@ _IDENTIFIER_FIELDS = {"submission_id", "assignment_id", "student_id"}
 
 
 def parse_submission_line(line: str) -> Submission:
-    """Parse one JSONL line into a validated immutable submission."""
     try:
         payload = json.loads(line)
     except json.JSONDecodeError as exc:

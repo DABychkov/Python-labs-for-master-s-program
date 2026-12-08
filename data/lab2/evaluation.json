@@ -1,0 +1,345 @@
+{
+  "report_version": "1.1",
+  "environment": {
+    "python": "3.10.10",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "cpu": "Intel64 Family 6 Model 140 Stepping 1, GenuineIntel"
+  },
+  "seed": 20261117,
+  "corpus": {
+    "submissions": 30,
+    "pairs": 40
+  },
+  "methods": {
+    "token": {
+      "dev_threshold": 0.16666666666666666,
+      "dev": {
+        "confusion_matrix": {
+          "tp": 9,
+          "fp": 0,
+          "tn": 10,
+          "fn": 1
+        },
+        "precision": 1.0,
+        "recall": 0.9,
+        "f1": 0.9473684210526316,
+        "uncertain_fraction": 0.0,
+        "review_required_definition": "score >= threshold"
+      },
+      "test": {
+        "confusion_matrix": {
+          "tp": 9,
+          "fp": 2,
+          "tn": 8,
+          "fn": 1
+        },
+        "precision": 0.8181818181818182,
+        "recall": 0.9,
+        "f1": 0.8571428571428572,
+        "uncertain_fraction": 0.0,
+        "review_required_definition": "score >= threshold"
+      },
+      "error_analysis": {
+        "errors_found": 3,
+        "examples": [
+          {
+            "case": "false_negative",
+            "actual_error": true,
+            "expected_derivation_relation": true,
+            "predicted_review_required": false,
+            "result": {
+              "left_submission_id": "sub-08-0",
+              "right_submission_id": "sub-08-1",
+              "assignment_id": "lab-1",
+              "method": "token",
+              "score": 0.1111111111111111,
+              "status": "ok",
+              "template_only": false,
+              "same_student": false,
+              "evidence": [
+                {
+                  "source": "sub-08-0:code",
+                  "line_start": 1,
+                  "line_end": 3,
+                  "explanation": "Исходный диапазон кода, использованный методом token."
+                },
+                {
+                  "source": "sub-08-1:code",
+                  "line_start": 1,
+                  "line_end": 3,
+                  "explanation": "Исходный диапазон кода, использованный методом token."
+                }
+              ],
+              "error": null
+            },
+            "interpretation": "Пропуск: score 0.111 ниже threshold 0.167, хотя пара размечена как производная."
+          },
+          {
+            "case": "false_positive",
+            "actual_error": true,
+            "expected_derivation_relation": false,
+            "predicted_review_required": true,
+            "result": {
+              "left_submission_id": "sub-09-1",
+              "right_submission_id": "sub-05-0",
+              "assignment_id": "lab-1",
+              "method": "token",
+              "score": 0.21428571428571427,
+              "status": "ok",
+              "template_only": false,
+              "same_student": false,
+              "evidence": [
+                {
+                  "source": "sub-09-1:code",
+                  "line_start": 1,
+                  "line_end": 3,
+                  "explanation": "Исходный диапазон кода, использованный методом token."
+                },
+                {
+                  "source": "sub-05-0:code",
+                  "line_start": 1,
+                  "line_end": 4,
+                  "explanation": "Исходный диапазон кода, использованный методом token."
+                }
+              ],
+              "error": null
+            },
+            "interpretation": "Ложная тревога: score 0.214 достиг threshold 0.167, хотя пара размечена как независимая."
+          },
+          {
+            "case": "false_positive",
+            "actual_error": true,
+            "expected_derivation_relation": false,
+            "predicted_review_required": true,
+            "result": {
+              "left_submission_id": "sub-09-0",
+              "right_submission_id": "sub-05-0",
+              "assignment_id": "lab-1",
+              "method": "token",
+              "score": 0.4166666666666667,
+              "status": "ok",
+              "template_only": false,
+              "same_student": false,
+              "evidence": [
+                {
+                  "source": "sub-09-0:code",
+                  "line_start": 1,
+                  "line_end": 3,
+                  "explanation": "Исходный диапазон кода, использованный методом token."
+                },
+                {
+                  "source": "sub-05-0:code",
+                  "line_start": 1,
+                  "line_end": 4,
+                  "explanation": "Исходный диапазон кода, использованный методом token."
+                }
+              ],
+              "error": null
+            },
+            "interpretation": "Ложная тревога: score 0.417 достиг threshold 0.167, хотя пара размечена как независимая."
+          },
+          {
+            "case": "allowed_template",
+            "actual_error": false,
+            "expected_derivation_relation": true,
+            "predicted_review_required": true,
+            "result": {
+              "left_submission_id": "sub-06-0",
+              "right_submission_id": "sub-06-2",
+              "assignment_id": "lab-1",
+              "method": "token",
+              "score": 0.4,
+              "status": "ok",
+              "template_only": true,
+              "same_student": false,
+              "evidence": [
+                {
+                  "source": "sub-06-0:code",
+                  "line_start": 1,
+                  "line_end": 1,
+                  "explanation": "Строка совпадает с разрешённым шаблоном; это не является доказательством нарушения."
+                },
+                {
+                  "source": "sub-06-2:code",
+                  "line_start": 1,
+                  "line_end": 1,
+                  "explanation": "Строка совпадает с разрешённым шаблоном; это не является доказательством нарушения."
+                },
+                {
+                  "source": "sub-06-0:code",
+                  "line_start": 1,
+                  "line_end": 4,
+                  "explanation": "Исходный диапазон кода, использованный методом token."
+                },
+                {
+                  "source": "sub-06-2:code",
+                  "line_start": 1,
+                  "line_end": 4,
+                  "explanation": "Исходный диапазон кода, использованный методом token."
+                }
+              ],
+              "error": null
+            },
+            "interpretation": "Типовой случай разрешённого шаблона: score=0.4; совпадение шаблона не является доказательством нарушения."
+          }
+        ],
+        "note": null
+      }
+    },
+    "ast": {
+      "dev_threshold": 1.0,
+      "dev": {
+        "confusion_matrix": {
+          "tp": 10,
+          "fp": 0,
+          "tn": 10,
+          "fn": 0
+        },
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "uncertain_fraction": 0.0,
+        "review_required_definition": "score >= threshold"
+      },
+      "test": {
+        "confusion_matrix": {
+          "tp": 10,
+          "fp": 0,
+          "tn": 10,
+          "fn": 0
+        },
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "uncertain_fraction": 0.0,
+        "review_required_definition": "score >= threshold"
+      },
+      "error_analysis": {
+        "errors_found": 0,
+        "examples": [
+          {
+            "case": "allowed_template",
+            "actual_error": false,
+            "expected_derivation_relation": true,
+            "predicted_review_required": true,
+            "result": {
+              "left_submission_id": "sub-06-0",
+              "right_submission_id": "sub-06-2",
+              "assignment_id": "lab-1",
+              "method": "ast",
+              "score": 1.0,
+              "status": "ok",
+              "template_only": true,
+              "same_student": false,
+              "evidence": [
+                {
+                  "source": "sub-06-0:code",
+                  "line_start": 1,
+                  "line_end": 1,
+                  "explanation": "Строка совпадает с разрешённым шаблоном; это не является доказательством нарушения."
+                },
+                {
+                  "source": "sub-06-2:code",
+                  "line_start": 1,
+                  "line_end": 1,
+                  "explanation": "Строка совпадает с разрешённым шаблоном; это не является доказательством нарушения."
+                },
+                {
+                  "source": "sub-06-0:code",
+                  "line_start": 1,
+                  "line_end": 4,
+                  "explanation": "Исходный диапазон кода, использованный методом ast."
+                },
+                {
+                  "source": "sub-06-2:code",
+                  "line_start": 1,
+                  "line_end": 4,
+                  "explanation": "Исходный диапазон кода, использованный методом ast."
+                }
+              ],
+              "error": null
+            },
+            "interpretation": "Типовой случай разрешённого шаблона: score=1.0; совпадение шаблона не является доказательством нарушения."
+          },
+          {
+            "case": "allowed_template",
+            "actual_error": false,
+            "expected_derivation_relation": true,
+            "predicted_review_required": true,
+            "result": {
+              "left_submission_id": "sub-05-0",
+              "right_submission_id": "sub-05-2",
+              "assignment_id": "lab-1",
+              "method": "ast",
+              "score": 1.0,
+              "status": "ok",
+              "template_only": true,
+              "same_student": false,
+              "evidence": [
+                {
+                  "source": "sub-05-0:code",
+                  "line_start": 1,
+                  "line_end": 1,
+                  "explanation": "Строка совпадает с разрешённым шаблоном; это не является доказательством нарушения."
+                },
+                {
+                  "source": "sub-05-2:code",
+                  "line_start": 1,
+                  "line_end": 1,
+                  "explanation": "Строка совпадает с разрешённым шаблоном; это не является доказательством нарушения."
+                },
+                {
+                  "source": "sub-05-0:code",
+                  "line_start": 1,
+                  "line_end": 4,
+                  "explanation": "Исходный диапазон кода, использованный методом ast."
+                },
+                {
+                  "source": "sub-05-2:code",
+                  "line_start": 1,
+                  "line_end": 4,
+                  "explanation": "Исходный диапазон кода, использованный методом ast."
+                }
+              ],
+              "error": null
+            },
+            "interpretation": "Типовой случай разрешённого шаблона: score=1.0; совпадение шаблона не является доказательством нарушения."
+          },
+          {
+            "case": "derivation_example",
+            "actual_error": false,
+            "expected_derivation_relation": true,
+            "predicted_review_required": true,
+            "result": {
+              "left_submission_id": "sub-08-0",
+              "right_submission_id": "sub-08-1",
+              "assignment_id": "lab-1",
+              "method": "ast",
+              "score": 1.0,
+              "status": "ok",
+              "template_only": false,
+              "same_student": false,
+              "evidence": [
+                {
+                  "source": "sub-08-0:code",
+                  "line_start": 1,
+                  "line_end": 3,
+                  "explanation": "Исходный диапазон кода, использованный методом ast."
+                },
+                {
+                  "source": "sub-08-1:code",
+                  "line_start": 1,
+                  "line_end": 3,
+                  "explanation": "Исходный диапазон кода, использованный методом ast."
+                }
+              ],
+              "error": null
+            },
+            "interpretation": "Типовой пример производной пары: score=1.0; результат является сигналом для проверки, а не автоматическим вердиктом."
+          }
+        ],
+        "note": "no errors found (FP=0, FN=0) on synthetic corpus; showing typical cases instead"
+      }
+    }
+  }
+}
