@@ -13,12 +13,15 @@ from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
 from .analysis import AnalysisContext, AnalysisReport
 from .analysis_service import AnalysisService
 from .models import Submission
+
+if TYPE_CHECKING:
+    from .job_repository import AnalysisJobRepository
 
 
 class JobStatus(str, Enum):
@@ -38,6 +41,7 @@ class AnalysisJob:
     submission_hash: str
     analyzer_id: str
     config_hash: str
+    idempotency_key: str = ""
     status: JobStatus = JobStatus.QUEUED
     attempt_no: int = 1
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
@@ -51,6 +55,7 @@ class AnalysisJob:
             "submission_hash": self.submission_hash,
             "analyzer_id": self.analyzer_id,
             "config_hash": self.config_hash,
+            "idempotency_key": self.idempotency_key,
             "status": self.status.value,
             "attempt_no": self.attempt_no,
             "created_at": self.created_at.isoformat(),
@@ -101,6 +106,7 @@ class AnalysisJobExecutor:
         timeout_seconds: float | None = 30.0,
         analysis_service: AnalysisService | None = None,
         adapter: JobAdapter | None = None,
+        repository: AnalysisJobRepository | None = None,
     ) -> None:
         if concurrency_limit < 1:
             raise ValueError("concurrency_limit must be at least 1")
@@ -116,6 +122,7 @@ class AnalysisJobExecutor:
         self._timeout_seconds = timeout_seconds
         self._analysis_service = analysis_service or AnalysisService()
         self._adapter = adapter or self._default_adapter
+        self._repository = repository
         self._executor = ThreadPoolExecutor(
             max_workers=concurrency_limit,
             thread_name_prefix="analysis-job",
@@ -146,21 +153,41 @@ class AnalysisJobExecutor:
         config_hash: str,
         attempt_no: int = 1,
         job_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> AnalysisJob:
         if attempt_no < 1:
             raise ValueError("attempt_no must be at least 1")
+        request_key = idempotency_key or str(uuid4())
         job = AnalysisJob(
             job_id=job_id or str(uuid4()),
             submission_id=submission.submission_id,
             submission_hash=submission.content_hash,
             analyzer_id=analyzer_id,
             config_hash=config_hash,
+            idempotency_key=request_key,
             attempt_no=attempt_no,
         )
         with self._lock:
             if self._closed:
                 raise RuntimeError("executor is closed")
-            if job.job_id in self._jobs:
+            created = True
+            if self._repository is not None:
+                job, created = self._repository.enqueue(
+                    submission,
+                    analyzer_id,
+                    config_hash,
+                    request_key,
+                    attempt_no,
+                    job.job_id,
+                )
+                if not created:
+                    if job.job_id not in self._jobs:
+                        self._jobs[job.job_id] = job
+                        self._results[job.job_id] = self._repository.get_result(
+                            job.job_id
+                        )
+                    return job
+            elif job.job_id in self._jobs:
                 raise ValueError(f"duplicate job_id: {job.job_id}")
 
             active_count = sum(not future.done() for future in self._futures.values())
@@ -171,6 +198,12 @@ class AnalysisJobExecutor:
                     status=JobStatus.REJECTED,
                     finished_at=_now(),
                 )
+                if self._repository is not None:
+                    rejected = self._repository.finish(
+                        job.job_id,
+                        JobStatus.REJECTED,
+                        error="executor queue is full",
+                    )
                 self._jobs[job.job_id] = rejected
                 self._results[job.job_id] = JobResult(
                     rejected,
@@ -192,6 +225,35 @@ class AnalysisJobExecutor:
             self._futures[job.job_id] = future
             return job
 
+    def run_queued(
+        self,
+        job: AnalysisJob,
+        submission: Submission,
+        context: AnalysisContext,
+    ) -> None:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("executor is closed")
+            if job.status != JobStatus.QUEUED:
+                raise ValueError(f"job is not queued: {job.job_id}")
+            if job.job_id in self._futures:
+                raise ValueError(f"job is already scheduled: {job.job_id}")
+            active_count = sum(not future.done() for future in self._futures.values())
+            if active_count >= self._concurrency_limit + self._queue_limit:
+                raise RuntimeError("executor capacity is full")
+            cancel_event = threading.Event()
+            self._jobs[job.job_id] = job
+            self._cancel_events[job.job_id] = cancel_event
+            future = self._executor.submit(
+                self._run_job,
+                job.job_id,
+                submission,
+                job.analyzer_id,
+                context,
+                cancel_event,
+            )
+            self._futures[job.job_id] = future
+
     def cancel(self, job_id: str) -> bool:
         with self._lock:
             job = self._jobs.get(job_id)
@@ -202,6 +264,9 @@ class AnalysisJobExecutor:
             self._cancel_requested.add(job_id)
             future = self._futures[job_id]
             if future.cancel():
+                if self._repository is not None:
+                    job = self._repository.finish(job_id, JobStatus.CANCELLED)
+                    self._jobs[job_id] = job
                 cancelled = replace(
                     job,
                     status=JobStatus.CANCELLED,
@@ -252,7 +317,10 @@ class AnalysisJobExecutor:
             if cancel_event.is_set():
                 self._finish(job_id, JobStatus.CANCELLED)
                 return None
-            job = replace(job, status=JobStatus.RUNNING, started_at=_now())
+            if self._repository is not None:
+                job = self._repository.mark_running(job_id)
+            else:
+                job = replace(job, status=JobStatus.RUNNING, started_at=_now())
             self._jobs[job_id] = job
             if self._timeout_seconds is not None:
                 timer = threading.Timer(
@@ -313,7 +381,15 @@ class AnalysisJobExecutor:
             job = self._jobs[job_id]
             if job.status not in {JobStatus.QUEUED, JobStatus.RUNNING}:
                 return
-            finished = replace(job, status=status, finished_at=_now())
+            if self._repository is not None:
+                finished = self._repository.finish(
+                    job_id,
+                    status,
+                    report=report,
+                    error=error,
+                )
+            else:
+                finished = replace(job, status=status, finished_at=_now())
             self._jobs[job_id] = finished
             self._results[job_id] = JobResult(finished, report, error)
             timer = self._timers.pop(job_id, None)

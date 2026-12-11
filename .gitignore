@@ -39,3 +39,9 @@ Thumbs.db
 .env
 .env.*
 *.local
+
+*.sqlite
+*.sqlite3
+*.db
+data/*.sqlite
+data/*.sqlite
