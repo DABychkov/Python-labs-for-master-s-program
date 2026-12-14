@@ -8,7 +8,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from .analysis import AnalysisReport
-from .jobs import AnalysisJob, JobResult, JobStatus
+from .jobs import AnalysisJob, DiagnosticReport, JobResult, JobStatus
 from .models import Submission
 
 
@@ -33,13 +33,22 @@ class AnalysisJobRepository(Protocol):
 
     def mark_running(self, job_id: str) -> AnalysisJob: ...
 
+    def begin_retry(self, job_id: str) -> AnalysisJob: ...
+
     def finish(
         self,
         job_id: str,
         status: JobStatus,
         report: AnalysisReport | None = None,
         error: str | None = None,
+        diagnostic: DiagnosticReport | None = None,
     ) -> AnalysisJob: ...
+
+    def record_diagnostic(self, diagnostic: DiagnosticReport) -> None: ...
+
+    def diagnostics(self, job_id: str | None = None) -> list[DiagnosticReport]: ...
+
+    def recover_incomplete(self, max_attempts: int) -> list[AnalysisJob]: ...
 
     def get_job(self, job_id: str) -> AnalysisJob: ...
 
@@ -64,6 +73,7 @@ class InMemoryAnalysisRepository:
         self._reports: dict[str, AnalysisReport] = {}
         self._errors: dict[str, str | None] = {}
         self._events: dict[str, list[dict[str, object]]] = {}
+        self._diagnostics: list[DiagnosticReport] = []
 
     def enqueue(
         self,
@@ -126,10 +136,29 @@ class InMemoryAnalysisRepository:
             job = self.get_job(job_id)
             if job.status != JobStatus.QUEUED:
                 raise ValueError(f"job is not queued: {job_id}")
-            running = _replace_job(job, JobStatus.RUNNING, started_at=_now())
+            running = _replace_job(
+                job,
+                JobStatus.RUNNING,
+                started_at=_now(),
+                execution_attempt=job.execution_attempt + 1,
+            )
             self._jobs[job_id] = running
             self._record_event(job_id, JobStatus.RUNNING, None)
             return running
+
+    def begin_retry(self, job_id: str) -> AnalysisJob:
+        with self._lock:
+            job = self.get_job(job_id)
+            if job.status != JobStatus.RUNNING:
+                raise ValueError(f"job is not running: {job_id}")
+            retried = _replace_job(
+                job,
+                JobStatus.RUNNING,
+                execution_attempt=job.execution_attempt + 1,
+            )
+            self._jobs[job_id] = retried
+            self._record_event(job_id, JobStatus.RUNNING, "retrying transient failure")
+            return retried
 
     def finish(
         self,
@@ -137,6 +166,7 @@ class InMemoryAnalysisRepository:
         status: JobStatus,
         report: AnalysisReport | None = None,
         error: str | None = None,
+        diagnostic: DiagnosticReport | None = None,
     ) -> AnalysisJob:
         if status in {JobStatus.QUEUED, JobStatus.RUNNING}:
             raise ValueError("finish requires a terminal status")
@@ -155,8 +185,60 @@ class InMemoryAnalysisRepository:
             self._errors[job_id] = error
             if report is not None:
                 self._reports[job_id] = report
+            if diagnostic is not None:
+                self._diagnostics.append(diagnostic)
             self._record_event(job_id, status, error)
             return finished
+
+    def record_diagnostic(self, diagnostic: DiagnosticReport) -> None:
+        with self._lock:
+            self._diagnostics.append(diagnostic)
+
+    def diagnostics(self, job_id: str | None = None) -> list[DiagnosticReport]:
+        with self._lock:
+            return [
+                diagnostic
+                for diagnostic in self._diagnostics
+                if job_id is None or diagnostic.job_id == job_id
+            ]
+
+    def recover_incomplete(self, max_attempts: int) -> list[AnalysisJob]:
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        with self._lock:
+            recovered = []
+            for job_id, job in tuple(self._jobs.items()):
+                if job.status != JobStatus.RUNNING:
+                    continue
+                if job_id in self._reports:
+                    succeeded = _replace_job(
+                        job,
+                        JobStatus.SUCCEEDED,
+                        finished_at=_now(),
+                    )
+                    self._jobs[job_id] = succeeded
+                    self._record_event(
+                        job_id,
+                        JobStatus.SUCCEEDED,
+                        "recovered previously committed report",
+                    )
+                    recovered.append(succeeded)
+                elif job.execution_attempt >= max_attempts:
+                    failed = _replace_job(
+                        job,
+                        JobStatus.FAILED,
+                        finished_at=_now(),
+                    )
+                    self._jobs[job_id] = failed
+                    self._errors[job_id] = "attempt limit reached before process restart"
+                    self._record_event(job_id, JobStatus.FAILED, self._errors[job_id])
+                    recovered.append(failed)
+                else:
+                    queued = _replace_job(job, JobStatus.QUEUED)
+                    self._jobs[job_id] = queued
+                    self._record_event(job_id, JobStatus.QUEUED, "requeued after restart")
+                    recovered.append(queued)
+            return recovered
 
     def get_job(self, job_id: str) -> AnalysisJob:
         with self._lock:
@@ -215,6 +297,7 @@ def _replace_job(
     status: JobStatus,
     started_at: datetime | None = None,
     finished_at: datetime | None = None,
+    execution_attempt: int | None = None,
 ) -> AnalysisJob:
     return AnalysisJob(
         job_id=job.job_id,
@@ -223,8 +306,14 @@ def _replace_job(
         analyzer_id=job.analyzer_id,
         config_hash=job.config_hash,
         idempotency_key=job.idempotency_key,
+        correlation_id=job.correlation_id,
         status=status,
         attempt_no=job.attempt_no,
+        execution_attempt=(
+            job.execution_attempt
+            if execution_attempt is None
+            else execution_attempt
+        ),
         created_at=job.created_at,
         started_at=started_at if started_at is not None else job.started_at,
         finished_at=finished_at,

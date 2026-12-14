@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import platform
+import random
 import sys
 import threading
 import time
@@ -34,6 +36,14 @@ class JobStatus(str, Enum):
     REJECTED = "rejected"
 
 
+class TransientAnalysisError(Exception):
+    """Анализатор явно сообщил о временной ошибке, допускающей повтор."""
+
+
+class PermanentAnalysisError(Exception):
+    """Анализатор явно сообщил об ошибке, которую повторять нельзя."""
+
+
 @dataclass(frozen=True)
 class AnalysisJob:
     job_id: str
@@ -42,8 +52,10 @@ class AnalysisJob:
     analyzer_id: str
     config_hash: str
     idempotency_key: str = ""
+    correlation_id: str = field(default_factory=lambda: str(uuid4()))
     status: JobStatus = JobStatus.QUEUED
     attempt_no: int = 1
+    execution_attempt: int = 0
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     started_at: datetime | None = None
     finished_at: datetime | None = None
@@ -56,8 +68,10 @@ class AnalysisJob:
             "analyzer_id": self.analyzer_id,
             "config_hash": self.config_hash,
             "idempotency_key": self.idempotency_key,
+            "correlation_id": self.correlation_id,
             "status": self.status.value,
             "attempt_no": self.attempt_no,
+            "execution_attempt": self.execution_attempt,
             "created_at": self.created_at.isoformat(),
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "finished_at": self.finished_at.isoformat() if self.finished_at else None,
@@ -78,6 +92,70 @@ class JobResult:
         }
 
 
+@dataclass(frozen=True)
+class DiagnosticReport:
+    correlation_id: str
+    job_id: str
+    attempt_no: int
+    execution_attempt: int
+    status: str
+    duration_ms: float
+    error_code: str | None
+    analyzer_version: str | None
+    failure_class: str | None
+    occurred_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "correlation_id": self.correlation_id,
+            "job_id": self.job_id,
+            "attempt_no": self.attempt_no,
+            "execution_attempt": self.execution_attempt,
+            "status": self.status,
+            "duration_ms": self.duration_ms,
+            "error_code": self.error_code,
+            "analyzer_version": self.analyzer_version,
+            "failure_class": self.failure_class,
+            "occurred_at": self.occurred_at.isoformat(),
+        }
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    max_attempts: int = 3
+    base_delay_seconds: float = 0.05
+    max_delay_seconds: float = 0.5
+    jitter_ratio: float = 0.2
+    random_source: Callable[[], float] = random.random
+    wait: Callable[[threading.Event, float], bool] = (
+        lambda cancel_event, delay: cancel_event.wait(delay)
+    )
+
+    def __post_init__(self) -> None:
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        if (
+            not math.isfinite(self.base_delay_seconds)
+            or self.base_delay_seconds < 0
+        ):
+            raise ValueError("base_delay_seconds must be finite and non-negative")
+        if (
+            not math.isfinite(self.max_delay_seconds)
+            or self.max_delay_seconds < 0
+        ):
+            raise ValueError("max_delay_seconds must be finite and non-negative")
+        if not 0 <= self.jitter_ratio <= 1:
+            raise ValueError("jitter_ratio must be between 0 and 1")
+
+    def delay_before(self, next_attempt: int) -> float:
+        exponential = min(
+            self.max_delay_seconds,
+            self.base_delay_seconds * (2 ** max(0, next_attempt - 2)),
+        )
+        jitter = 1 + self.jitter_ratio * (2 * self.random_source() - 1)
+        return max(0.0, min(self.max_delay_seconds, exponential * jitter))
+
+
 class JobCancelled(Exception):
     """Исключение, которое должен выбросить адаптер, если задача была отменена."""
 
@@ -85,6 +163,8 @@ class JobCancelled(Exception):
 JobAdapter = Callable[
     [Submission, str, AnalysisContext, threading.Event], AnalysisReport
 ]
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def configuration_hash(configuration: object) -> str:
@@ -107,6 +187,7 @@ class AnalysisJobExecutor:
         analysis_service: AnalysisService | None = None,
         adapter: JobAdapter | None = None,
         repository: AnalysisJobRepository | None = None,
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         if concurrency_limit < 1:
             raise ValueError("concurrency_limit must be at least 1")
@@ -123,6 +204,7 @@ class AnalysisJobExecutor:
         self._analysis_service = analysis_service or AnalysisService()
         self._adapter = adapter or self._default_adapter
         self._repository = repository
+        self._retry_policy = retry_policy or RetryPolicy()
         self._executor = ThreadPoolExecutor(
             max_workers=concurrency_limit,
             thread_name_prefix="analysis-job",
@@ -320,7 +402,12 @@ class AnalysisJobExecutor:
             if self._repository is not None:
                 job = self._repository.mark_running(job_id)
             else:
-                job = replace(job, status=JobStatus.RUNNING, started_at=_now())
+                job = replace(
+                    job,
+                    status=JobStatus.RUNNING,
+                    started_at=_now(),
+                    execution_attempt=job.execution_attempt + 1,
+                )
             self._jobs[job_id] = job
             if self._timeout_seconds is not None:
                 timer = threading.Timer(
@@ -332,28 +419,88 @@ class AnalysisJobExecutor:
                 self._timers[job_id] = timer
                 timer.start()
 
-        try:
-            report = self._adapter(
-                submission,
-                analyzer_id,
-                context,
-                cancel_event,
+        while True:
+            with self._lock:
+                job = self._jobs[job_id]
+            started = time.perf_counter()
+            try:
+                report = self._adapter(
+                    submission,
+                    analyzer_id,
+                    context,
+                    cancel_event,
+                )
+            except JobCancelled:
+                self._finish(job_id, JobStatus.CANCELLED)
+                return None
+            except Exception as error:
+                duration_ms = (time.perf_counter() - started) * 1000
+                failure_class = _failure_class(error)
+                diagnostic = DiagnosticReport(
+                    correlation_id=job.correlation_id,
+                    job_id=job.job_id,
+                    attempt_no=job.attempt_no,
+                    execution_attempt=job.execution_attempt,
+                    status=JobStatus.FAILED.value,
+                    duration_ms=duration_ms,
+                    error_code=type(error).__name__,
+                    analyzer_version=None,
+                    failure_class=failure_class,
+                )
+                self._log_diagnostic(diagnostic)
+                if (
+                    failure_class == "transient"
+                    and job.execution_attempt < self._retry_policy.max_attempts
+                ):
+                    if cancel_event.is_set() or self._retry_policy.wait(
+                        cancel_event,
+                        self._retry_policy.delay_before(
+                            job.execution_attempt + 1
+                        ),
+                    ):
+                        self._finish(job_id, JobStatus.CANCELLED)
+                        return None
+                    if self._repository is not None:
+                        self._repository.record_diagnostic(diagnostic)
+                        job = self._repository.begin_retry(job_id)
+                    else:
+                        job = replace(
+                            job,
+                            execution_attempt=job.execution_attempt + 1,
+                        )
+                    with self._lock:
+                        self._jobs[job_id] = job
+                    continue
+                self._finish(
+                    job_id,
+                    JobStatus.FAILED,
+                    error=f"{type(error).__name__}: {error}",
+                    diagnostic=diagnostic,
+                )
+                return None
+            duration_ms = (time.perf_counter() - started) * 1000
+            if cancel_event.is_set():
+                self._finish(job_id, JobStatus.CANCELLED)
+                return None
+            diagnostic = DiagnosticReport(
+                correlation_id=job.correlation_id,
+                job_id=job.job_id,
+                attempt_no=job.attempt_no,
+                execution_attempt=job.execution_attempt,
+                status=JobStatus.SUCCEEDED.value,
+                duration_ms=duration_ms,
+                error_code=None,
+                analyzer_version=report.analyzer_version,
+                failure_class=None,
             )
-        except JobCancelled:
-            self._finish(job_id, JobStatus.CANCELLED)
-            return None
-        except Exception as error:
             self._finish(
                 job_id,
-                JobStatus.FAILED,
-                error=f"{type(error).__name__}: {error}",
+                JobStatus.SUCCEEDED,
+                report=report,
+                diagnostic=diagnostic,
             )
-            return None
-        if cancel_event.is_set():
-            self._finish(job_id, JobStatus.CANCELLED)
-            return None
-        self._finish(job_id, JobStatus.SUCCEEDED, report=report)
-        return report
+            self._log_diagnostic(diagnostic)
+            return report
 
     def _timeout_job(self, job_id: str) -> None:
         with self._lock:
@@ -364,10 +511,27 @@ class AnalysisJobExecutor:
             ):
                 return
             self._cancel_events[job_id].set()
+            diagnostic = DiagnosticReport(
+                correlation_id=job.correlation_id,
+                job_id=job.job_id,
+                attempt_no=job.attempt_no,
+                execution_attempt=job.execution_attempt,
+                status=JobStatus.TIMED_OUT.value,
+                duration_ms=(
+                    (_now() - job.started_at).total_seconds() * 1000
+                    if job.started_at
+                    else 0.0
+                ),
+                error_code="job_timeout",
+                analyzer_version=None,
+                failure_class="transient",
+            )
+            self._log_diagnostic(diagnostic)
             self._finish(
                 job_id,
                 JobStatus.TIMED_OUT,
                 error=f"job exceeded timeout of {self._timeout_seconds} seconds",
+                diagnostic=diagnostic,
             )
 
     def _finish(
@@ -376,6 +540,7 @@ class AnalysisJobExecutor:
         status: JobStatus,
         report: AnalysisReport | None = None,
         error: str | None = None,
+        diagnostic: DiagnosticReport | None = None,
     ) -> None:
         with self._lock:
             job = self._jobs[job_id]
@@ -387,6 +552,7 @@ class AnalysisJobExecutor:
                     status,
                     report=report,
                     error=error,
+                    diagnostic=diagnostic,
                 )
             else:
                 finished = replace(job, status=status, finished_at=_now())
@@ -395,6 +561,13 @@ class AnalysisJobExecutor:
             timer = self._timers.pop(job_id, None)
             if timer is not None:
                 timer.cancel()
+
+    @staticmethod
+    def _log_diagnostic(diagnostic: DiagnosticReport) -> None:
+        _LOGGER.info(
+            "analysis_diagnostic",
+            extra={"diagnostic": diagnostic.as_dict()},
+        )
 
     def _default_adapter(
         self,
@@ -413,6 +586,14 @@ class AnalysisJobExecutor:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _failure_class(error: Exception) -> str:
+    if isinstance(error, PermanentAnalysisError):
+        return "permanent"
+    if isinstance(error, (TransientAnalysisError, TimeoutError, ConnectionError)):
+        return "transient"
+    return "permanent"
 
 
 def benchmark_execution(

@@ -44,4 +44,4 @@ Thumbs.db
 *.sqlite3
 *.db
 data/*.sqlite
-data/*.sqlite
+data/*.sqlite3

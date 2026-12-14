@@ -13,6 +13,7 @@ from .analysis import Assignment
 from .jobs import (
     AnalysisJobExecutor,
     JobStatus,
+    RetryPolicy,
     benchmark_execution,
     configuration_hash,
 )
@@ -49,7 +50,7 @@ def analyze_jsonl(
 
 def main(argv: Sequence[str] | None = None, stdout: TextIO | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
-    commands = {"submit", "analyze", "status", "report", "batch"}
+    commands = {"submit", "analyze", "status", "report", "diagnostics", "batch"}
     if not any(argument in commands for argument in arguments) and not any(
         argument in {"-h", "--help"} for argument in arguments
     ):
@@ -71,12 +72,19 @@ def main(argv: Sequence[str] | None = None, stdout: TextIO | None = None) -> int
     analyze_parser.add_argument("--concurrency-limit", type=int, default=3)
     analyze_parser.add_argument("--queue-limit", type=int, default=20)
     analyze_parser.add_argument("--timeout", type=float, default=30.0)
+    analyze_parser.add_argument("--max-attempts", type=int, default=3)
 
     status_parser = subparsers.add_parser("status", help="show persisted job statuses")
     status_parser.add_argument("job_id", nargs="?")
 
     report_parser = subparsers.add_parser("report", help="show a persisted analysis report")
     report_parser.add_argument("job_id")
+
+    diagnostics_parser = subparsers.add_parser(
+        "diagnostics",
+        help="show diagnostic reports separately from final analysis reports",
+    )
+    diagnostics_parser.add_argument("job_id", nargs="?")
 
     batch_parser = subparsers.add_parser("batch", help="run an in-memory JSONL batch")
     batch_parser.add_argument("submissions", type=Path)
@@ -108,6 +116,8 @@ def main(argv: Sequence[str] | None = None, stdout: TextIO | None = None) -> int
         result = _analyze(args, repository)
     elif args.command == "status":
         result = _status(args, repository)
+    elif args.command == "diagnostics":
+        result = _diagnostics(args, repository)
     else:
         result = _report(args, repository)
     print(json.dumps(result, ensure_ascii=False, indent=2), file=output)
@@ -149,8 +159,14 @@ def _submit(args: argparse.Namespace, repository: SQLiteAnalysisRepository) -> d
     attempt_no = 1
     if args.retry_of:
         previous = repository.get_job(args.retry_of)
-        if previous.status != JobStatus.FAILED:
-            raise ValueError("only failed jobs can be retried")
+        if previous.status not in {JobStatus.FAILED, JobStatus.TIMED_OUT}:
+            raise ValueError("only failed or timed-out jobs can be retried")
+        previous_diagnostics = repository.diagnostics(previous.job_id)
+        if (
+            previous_diagnostics
+            and previous_diagnostics[-1].failure_class != "transient"
+        ):
+            raise ValueError("permanent analysis failures cannot be retried")
         if args.idempotency_key == previous.idempotency_key:
             raise ValueError("a retry must use a new idempotency_key")
         if (
@@ -175,6 +191,9 @@ def _analyze(
     args: argparse.Namespace,
     repository: SQLiteAnalysisRepository,
 ) -> dict[str, object]:
+    if args.max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
+    recovered = repository.recover_incomplete(args.max_attempts)
     context, assignments = _load_context(args.assignments)
     pending = repository.list_jobs(JobStatus.QUEUED)
     capacity = args.concurrency_limit + args.queue_limit
@@ -186,6 +205,7 @@ def _analyze(
         queue_limit=args.queue_limit,
         timeout_seconds=args.timeout,
         repository=repository,
+        retry_policy=RetryPolicy(max_attempts=args.max_attempts),
     ) as executor:
         for offset in range(0, len(pending), capacity):
             batch = pending[offset : offset + capacity]
@@ -205,9 +225,17 @@ def _analyze(
                 )
             executor.wait_all()
             completed_ids.extend(job.job_id for job in batch)
-    results = [repository.get_result(job_id) for job_id in completed_ids]
+    recovered_terminal_ids = [
+        job.job_id
+        for job in recovered
+        if job.status in {JobStatus.SUCCEEDED, JobStatus.FAILED}
+        and job.job_id not in completed_ids
+    ]
+    result_ids = completed_ids + recovered_terminal_ids
+    results = [repository.get_result(job_id) for job_id in result_ids]
     return {
         **_results_report(results),
+        "recovered_jobs": [job.as_dict() for job in recovered],
         "remaining_queued": len(repository.list_jobs(JobStatus.QUEUED)),
     }
 
@@ -235,6 +263,18 @@ def _report(
     return {
         "job": result.job.as_dict(),
         "report": result.report.as_dict(),
+    }
+
+
+def _diagnostics(
+    args: argparse.Namespace,
+    repository: SQLiteAnalysisRepository,
+) -> dict[str, object]:
+    return {
+        "diagnostics": [
+            diagnostic.as_dict()
+            for diagnostic in repository.diagnostics(args.job_id)
+        ]
     }
 
 

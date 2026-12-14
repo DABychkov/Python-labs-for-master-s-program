@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from .analysis import AnalysisReport, Evidence
 from .job_repository import IdempotencyConflict, SubmissionConflict
-from .jobs import AnalysisJob, JobResult, JobStatus
+from .jobs import AnalysisJob, DiagnosticReport, JobResult, JobStatus
 from .models import Submission
 from .parser import parse_submission
 
@@ -90,8 +90,9 @@ class SQLiteAnalysisRepository:
                 """
                 INSERT INTO analysis_jobs (
                     job_id, submission_id, submission_hash, analyzer_id,
-                    config_hash, idempotency_key, status, attempt_no, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    config_hash, idempotency_key, correlation_id, status,
+                    attempt_no, execution_attempt, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     proposed.job_id,
@@ -100,8 +101,10 @@ class SQLiteAnalysisRepository:
                     proposed.analyzer_id,
                     proposed.config_hash,
                     idempotency_key,
+                    proposed.correlation_id,
                     proposed.status.value,
                     proposed.attempt_no,
+                    proposed.execution_attempt,
                     proposed.created_at.isoformat(),
                 ),
             )
@@ -117,7 +120,8 @@ class SQLiteAnalysisRepository:
             cursor = connection.execute(
                 """
                 UPDATE analysis_jobs
-                SET status = ?, started_at = ?, finished_at = NULL, error = NULL
+                SET status = ?, started_at = ?, finished_at = NULL, error = NULL,
+                    execution_attempt = execution_attempt + 1
                 WHERE job_id = ? AND status = ?
                 """,
                 (
@@ -134,12 +138,35 @@ class SQLiteAnalysisRepository:
 
         return self._write(operation)
 
+    def begin_retry(self, job_id: str) -> AnalysisJob:
+        def operation(connection: sqlite3.Connection) -> AnalysisJob:
+            cursor = connection.execute(
+                """
+                UPDATE analysis_jobs
+                SET execution_attempt = execution_attempt + 1
+                WHERE job_id = ? AND status = ?
+                """,
+                (job_id, JobStatus.RUNNING.value),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError(f"job is not running: {job_id}")
+            self._insert_event(
+                connection,
+                job_id,
+                JobStatus.RUNNING,
+                "retrying transient failure",
+            )
+            return self._get_job(connection, job_id)
+
+        return self._write(operation)
+
     def finish(
         self,
         job_id: str,
         status: JobStatus,
         report: AnalysisReport | None = None,
         error: str | None = None,
+        diagnostic: DiagnosticReport | None = None,
     ) -> AnalysisJob:
         if status in {JobStatus.QUEUED, JobStatus.RUNNING}:
             raise ValueError("finish requires a terminal status")
@@ -156,22 +183,30 @@ class SQLiteAnalysisRepository:
                     return current
                 raise ValueError(f"job is already terminal: {job_id}")
             if report is not None:
-                connection.execute(
-                    """
-                    INSERT INTO analysis_reports (job_id, report_json, created_at)
-                    VALUES (?, ?, ?)
-                    """,
-                    (
-                        job_id,
-                        json.dumps(
-                            report.as_dict(),
-                            ensure_ascii=False,
-                            sort_keys=True,
-                            separators=(",", ":"),
-                        ),
-                        finished_at,
-                    ),
+                report_json = json.dumps(
+                    report.as_dict(),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
                 )
+                existing_report = connection.execute(
+                    "SELECT report_json FROM analysis_reports WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if existing_report is None:
+                    connection.execute(
+                        """
+                        INSERT INTO analysis_reports (job_id, report_json, created_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (job_id, report_json, finished_at),
+                    )
+                elif existing_report["report_json"] != report_json:
+                    raise ValueError(
+                        f"job already has a different canonical report: {job_id}"
+                    )
+            if diagnostic is not None:
+                self._insert_diagnostic(connection, diagnostic)
             connection.execute(
                 """
                 UPDATE analysis_jobs SET status = ?, finished_at = ?, error = ?
@@ -181,6 +216,128 @@ class SQLiteAnalysisRepository:
             )
             self._insert_event(connection, job_id, status, error)
             return self._get_job(connection, job_id)
+
+        return self._write(operation)
+
+    def record_diagnostic(self, diagnostic: DiagnosticReport) -> None:
+        self._write(
+            lambda connection: self._insert_diagnostic(connection, diagnostic)
+        )
+
+    def diagnostics(self, job_id: str | None = None) -> list[DiagnosticReport]:
+        with self._read() as connection:
+            if job_id is None:
+                rows = connection.execute(
+                    "SELECT report_json FROM diagnostic_reports ORDER BY sequence"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT report_json FROM diagnostic_reports
+                    WHERE job_id = ? ORDER BY sequence
+                    """,
+                    (job_id,),
+                ).fetchall()
+            return [
+                _diagnostic_from_dict(json.loads(row["report_json"]))
+                for row in rows
+            ]
+
+    def recover_incomplete(self, max_attempts: int) -> list[AnalysisJob]:
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        recovered_at = _now_iso()
+
+        def operation(connection: sqlite3.Connection) -> list[AnalysisJob]:
+            rows = connection.execute(
+                "SELECT * FROM analysis_jobs WHERE status = ?",
+                (JobStatus.RUNNING.value,),
+            ).fetchall()
+            recovered: list[AnalysisJob] = []
+            for row in rows:
+                job_id = row["job_id"]
+                report_row = connection.execute(
+                    "SELECT report_json FROM analysis_reports WHERE job_id = ?",
+                    (job_id,),
+                ).fetchone()
+                if report_row is not None:
+                    connection.execute(
+                        """
+                        UPDATE analysis_jobs
+                        SET status = ?, finished_at = ?, error = NULL
+                        WHERE job_id = ?
+                        """,
+                        (JobStatus.SUCCEEDED.value, recovered_at, job_id),
+                    )
+                    self._insert_event(
+                        connection,
+                        job_id,
+                        JobStatus.SUCCEEDED,
+                        "recovered previously committed report",
+                    )
+                elif row["execution_attempt"] >= max_attempts:
+                    error_code = "interrupted_attempt_limit"
+                    details = "attempt limit reached before CLI restart"
+                    connection.execute(
+                        """
+                        UPDATE analysis_jobs
+                        SET status = ?, finished_at = ?, error = ?
+                        WHERE job_id = ?
+                        """,
+                        (JobStatus.FAILED.value, recovered_at, details, job_id),
+                    )
+                    self._insert_diagnostic(
+                        connection,
+                        DiagnosticReport(
+                            correlation_id=row["correlation_id"],
+                            job_id=job_id,
+                            attempt_no=row["attempt_no"],
+                            execution_attempt=row["execution_attempt"],
+                            status=JobStatus.FAILED.value,
+                            duration_ms=0.0,
+                            error_code=error_code,
+                            analyzer_version=None,
+                            failure_class="transient",
+                        ),
+                    )
+                    self._insert_event(
+                        connection,
+                        job_id,
+                        JobStatus.FAILED,
+                        details,
+                    )
+                else:
+                    details = "requeued after interrupted CLI attempt"
+                    connection.execute(
+                        """
+                        UPDATE analysis_jobs
+                        SET status = ?, started_at = NULL, finished_at = NULL, error = NULL
+                        WHERE job_id = ?
+                        """,
+                        (JobStatus.QUEUED.value, job_id),
+                    )
+                    self._insert_diagnostic(
+                        connection,
+                        DiagnosticReport(
+                            correlation_id=row["correlation_id"],
+                            job_id=job_id,
+                            attempt_no=row["attempt_no"],
+                            execution_attempt=row["execution_attempt"],
+                            status="recovered",
+                            duration_ms=0.0,
+                            error_code="cli_interrupted",
+                            analyzer_version=None,
+                            failure_class="transient",
+                        ),
+                    )
+                    self._insert_event(
+                        connection,
+                        job_id,
+                        JobStatus.QUEUED,
+                        details,
+                    )
+                recovered.append(self._get_job(connection, job_id))
+            return recovered
 
         return self._write(operation)
 
@@ -294,6 +451,7 @@ class SQLiteAnalysisRepository:
             analyzer_id TEXT NOT NULL,
             config_hash TEXT NOT NULL,
             idempotency_key TEXT NOT NULL UNIQUE,
+            correlation_id TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL CHECK (
                 status IN (
                     'queued', 'running', 'succeeded', 'failed', 'cancelled',
@@ -301,6 +459,7 @@ class SQLiteAnalysisRepository:
                 )
             ),
             attempt_no INTEGER NOT NULL CHECK (attempt_no >= 1),
+            execution_attempt INTEGER NOT NULL DEFAULT 0 CHECK (execution_attempt >= 0),
             created_at TEXT NOT NULL,
             started_at TEXT,
             finished_at TEXT,
@@ -318,6 +477,12 @@ class SQLiteAnalysisRepository:
             changed_at TEXT NOT NULL,
             details TEXT
         );
+        CREATE TABLE IF NOT EXISTS diagnostic_reports (
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL REFERENCES analysis_jobs(job_id),
+            report_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
         """
         )
 
@@ -325,6 +490,30 @@ class SQLiteAnalysisRepository:
             for statement in schema.split(";"):
                 if statement.strip():
                     connection.execute(statement)
+            columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(analysis_jobs)"
+                ).fetchall()
+            }
+            if "correlation_id" not in columns:
+                connection.execute(
+                    "ALTER TABLE analysis_jobs ADD COLUMN "
+                    "correlation_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "execution_attempt" not in columns:
+                connection.execute(
+                    "ALTER TABLE analysis_jobs ADD COLUMN "
+                    "execution_attempt INTEGER NOT NULL DEFAULT 0"
+                )
+            rows = connection.execute(
+                "SELECT job_id FROM analysis_jobs WHERE correlation_id = ''"
+            ).fetchall()
+            for row in rows:
+                connection.execute(
+                    "UPDATE analysis_jobs SET correlation_id = ? WHERE job_id = ?",
+                    (_new_job_id(), row["job_id"]),
+                )
 
         self._write(operation)
 
@@ -368,6 +557,28 @@ class SQLiteAnalysisRepository:
             (job_id, status.value, _now_iso(), details),
         )
 
+    def _insert_diagnostic(
+        self,
+        connection: sqlite3.Connection,
+        diagnostic: DiagnosticReport,
+    ) -> None:
+        connection.execute(
+            """
+            INSERT INTO diagnostic_reports (job_id, report_json, created_at)
+            VALUES (?, ?, ?)
+            """,
+            (
+                diagnostic.job_id,
+                json.dumps(
+                    diagnostic.as_dict(),
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+                diagnostic.occurred_at.isoformat(),
+            ),
+        )
+
     def _get_job(self, connection: sqlite3.Connection, job_id: str) -> AnalysisJob:
         row = connection.execute(
             "SELECT * FROM analysis_jobs WHERE job_id = ?",
@@ -382,8 +593,10 @@ class SQLiteAnalysisRepository:
             analyzer_id=row["analyzer_id"],
             config_hash=row["config_hash"],
             idempotency_key=row["idempotency_key"],
+            correlation_id=row["correlation_id"],
             status=JobStatus(row["status"]),
             attempt_no=row["attempt_no"],
+            execution_attempt=row["execution_attempt"],
             created_at=datetime.fromisoformat(row["created_at"]),
             started_at=(
                 datetime.fromisoformat(row["started_at"])
@@ -456,6 +669,33 @@ def _report_from_dict(data: dict[str, object]) -> AnalysisReport:
             for item in evidence_data
             if isinstance(item, dict)
         ),
+    )
+
+
+def _diagnostic_from_dict(data: dict[str, object]) -> DiagnosticReport:
+    return DiagnosticReport(
+        correlation_id=str(data["correlation_id"]),
+        job_id=str(data["job_id"]),
+        attempt_no=int(data["attempt_no"]),
+        execution_attempt=int(data["execution_attempt"]),
+        status=str(data["status"]),
+        duration_ms=float(data["duration_ms"]),
+        error_code=(
+            str(data["error_code"])
+            if data["error_code"] is not None
+            else None
+        ),
+        analyzer_version=(
+            str(data["analyzer_version"])
+            if data["analyzer_version"] is not None
+            else None
+        ),
+        failure_class=(
+            str(data["failure_class"])
+            if data["failure_class"] is not None
+            else None
+        ),
+        occurred_at=datetime.fromisoformat(str(data["occurred_at"])),
     )
 
 

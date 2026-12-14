@@ -197,7 +197,7 @@ def test_persistent_cli_commands_share_database_between_invocations(tmp_path, ca
     assert report["job"]["job_id"] == job_id
 
 
-def test_cli_retry_creates_a_new_attempt_without_replacing_failed_job(
+def test_cli_does_not_retry_a_permanent_failure(
     tmp_path,
     capsys,
 ):
@@ -236,29 +236,27 @@ def test_cli_retry_creates_a_new_attempt_without_replacing_failed_job(
     ) == 1
     assert json.loads(capsys.readouterr().out)["statuses"]["failed"] == 1
 
-    assert main(
-        [
-            "--db",
-            str(database),
-            "submit",
-            str(submission_path),
-            "--assignments",
-            str(assignments_path),
-            "--analyzer",
-            "unknown",
-            "--idempotency-key",
-            "retry-request",
-            "--retry-of",
-            first["job_id"],
-        ]
-    ) == 0
-    second = json.loads(capsys.readouterr().out)["job"]
+    with pytest.raises(ValueError, match="permanent analysis failures cannot be retried"):
+        main(
+            [
+                "--db",
+                str(database),
+                "submit",
+                str(submission_path),
+                "--assignments",
+                str(assignments_path),
+                "--analyzer",
+                "unknown",
+                "--idempotency-key",
+                "retry-request",
+                "--retry-of",
+                first["job_id"],
+            ]
+        )
 
-    assert second["job_id"] != first["job_id"]
-    assert second["attempt_no"] == 2
     repository = SQLiteAnalysisRepository(database)
     assert repository.get_job(first["job_id"]).status == JobStatus.FAILED
-    assert repository.get_job(second["job_id"]).status == JobStatus.QUEUED
+    assert len(repository.list_jobs()) == 1
 
 
 def test_persistent_executor_uses_existing_idempotent_job(tmp_path):

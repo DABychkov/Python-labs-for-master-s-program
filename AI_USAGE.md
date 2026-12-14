@@ -29,9 +29,24 @@
 - вынес контракт `AnalysisJobRepository` и потокобезопасный `InMemoryAnalysisRepository`, чтобы executor не зависел от конкретного backend;
 - сделал `enqueue` транзакционным и идемпотентным: одинаковый ключ с теми же хешами возвращает прежнюю задачу, иной payload даёт `IdempotencyConflict`; конфликт содержимого сдачи также не перезаписывает оригинал;
 - добавил атомарную запись отчёта и `succeeded`, журнал переходов и rollback при ошибке сохранения;
-- подключил persistent-команды `lab-jobs submit/analyze/status/report`; отдельные вызовы работают с одной БД, а retry после `failed` требует нового ключа, того же содержимого/анализатора/конфигурации и увеличивает `attempt_no`;
-- не реализовывал углублённые recovery прерванной CLI-обработки и повтор SQLite-транзакций при конкурентной блокировке;
+- подключил persistent-команды `lab-jobs submit/analyze/status/report`; отдельные вызовы работают с одной БД, а retry после `failed` требует нового ключа, того же содержимого/анализатора/конфигурации и увеличивает `attempt_no` (в ЛР4А постоянные ошибки дополнительно запрещено повторять);
+- recovery прерванной CLI-обработки не относился к этапу ЛР3Б; повтор SQLite-транзакций при конкурентной блокировке не реализовывался;
 - добавил тесты на повторное открытие БД, idempotency/conflict, rollback при сбое вставки отчёта, историю попыток и сквозной CLI между отдельными вызовами.
+- ЛР 4 этап А: добавил `TransientAnalysisError`, `PermanentAnalysisError`,
+  `RetryPolicy` с лимитом попыток, exponential backoff+jitter и управляемыми
+  ожиданием/случайностью для детерминированных тестов;
+- расширил persistent SQLite recovery для незавершённых `running`-задач,
+  сохранил фактический счётчик попыток, ограничил финальные повторы и оставил
+  запись финального отчёта вместе со статусом `succeeded` атомарной;
+- добавил отдельные `DiagnosticReport` и SQLite-таблицу диагностик, CLI-команду
+  `diagnostics`, а также structured logging с correlation/job ID, попыткой,
+  статусом, длительностью, кодом ошибки и версией анализатора без текста кода
+  сдачи и сообщения исключения;
+- запретил CLI-повтор постоянной ошибки, сохранил возможность продолжать
+  обработку остальных заданий после падения plugin;
+- добавил `tests/test_reliability.py` для retry-классификации, изоляции сбоя
+  plugin, восстановления CLI и отсутствия повторного итогового отчёта; изменил
+  тест CLI ЛР3Б для проверки запрета permanent retry.
 
 
 ## Помощь ИИ
@@ -44,6 +59,10 @@
 - Черновики `Protocol` (`Analyzer`, `AnalysisContext`, `SubmissionSource`), `AnalyzerRegistry`, `AnalysisService`.
 - Подсказки по `yield from`, `@dataclass(frozen=True)` для `Evidence`/`AnalysisReport`, `contextmanager`-паттерн.
 - Черновики тестов этапа Б
+- Подсказки по разделению permanent/transient ошибок, bounded retry с
+  backoff+jitter и внедряемыми в тестах источником случайности/ожидания.
+- Черновики structured diagnostic reports, безопасных логов и SQLite recovery
+  в CLI; анализ транзакционной границы итогового отчёта.
 - Черновики `CodeFeatures`/`AstFeatures`/`SimilarityResult`, `_jaccard`, `_freeze_ast`, `_similarity_evidence`.
 - Подсказки по `tokenize.generate_tokens(io.StringIO(...).readline)`, `ast.NodeTransformer`, `visit_FunctionDef`/`visit_ClassDef`, `frozenset(zip(...))`.
 - Черновики тестов ЛР 2 .
@@ -64,4 +83,14 @@
 - ЛР 2 этап Б: `python -m pytest tests/test_experiments.py -v` — 6 passed; корпус 30/40 сгенерирован с seed `20261117`, `evaluate` даёт F1 0.857 для token и 1.0 для AST, `profile` — wall time 147.51 ms до и 83.51 ms после оптимизации, `score_invariant=true`.
 - ЛР 3 этап А: `python -m pytest tests/test_jobs.py -v` проверяет лимиты, отмену, тайм-аут, ошибки и CLI; `lab-jobs-benchmark` сравнивает потоки для задержек и процессы для CPU-нагрузки. Синхронный анализатор нельзя безопасно прервать посреди произвольного вызова: адаптер должен кооперативно проверять cancellation event.
 - Контрольный benchmark на 6 задачах/3 workers (Windows, Python 3.10.10): задержки — 81.98 ms последовательно и 30.59 ms в потоках; CPU — 573.62 ms последовательно и 529.75 ms в процессах; ошибок 0. Эти цифры зависят от машины и размера задачи; в CPU-замер включён запуск пула процессов.
-- ЛР 3 этап Б: до исключения углублённого уровня полный набор тестов проходил (68 passed); после удаления recovery и SQLite bounded retry тестовый запуск не удался из-за недоступности sandbox runner, поэтому финальное число passed не заявляется. Pylance diagnostics для изменённых Python-файлов пусты. Остаются контрактная проверка in-memory/SQLite, транзакционный rollback, idempotency, retry неудачной попытки и persistent CLI-команды.
+- ЛР 3 этап Б: до исключения углублённого уровня полный набор тестов проходил (68 passed); после удаления recovery и SQLite bounded retry тестовый запуск не удался из-за недоступности sandbox runner, поэтому финальное число passed для состояния ЛР3Б тогда не заявлялось.
+- ЛР 4 этап А: проверка `problems` для изменённых файлов не выявила
+  диагностик. Повторный запуск `pytest` в текущей сессии заблокирован
+  окружением: Windows sandbox сообщил, что требует BaseContainer. Поэтому
+  результат тестов ЛР4А и регрессионных тестов пока не подтверждён запуском.
+  Проверить можно командами:
+
+  ```powershell
+  python -m pytest tests\test_reliability.py tests\test_jobs.py tests\test_sqlite_repository.py -q
+  python -m pytest -q
+  ```
