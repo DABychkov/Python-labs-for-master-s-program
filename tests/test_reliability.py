@@ -1,5 +1,6 @@
 import json
 import logging
+import sqlite3
 
 import pytest
 
@@ -14,7 +15,7 @@ from lab_system.jobs import (
     TransientAnalysisError,
     configuration_hash,
 )
-from lab_system.jobs_cli import main
+from lab_system.jobs_cli import _results_report, main
 from lab_system.parser import parse_submission
 from lab_system.registry import AnalyzerRegistry
 from lab_system.sources import InMemoryAnalysisContext
@@ -89,6 +90,9 @@ def test_transient_error_retries_with_bounded_jitter_and_persists_diagnostics(
     assert result.job.status == JobStatus.FAILED
     assert result.job.execution_attempt == 3
     assert result.report is None
+    result_summary = _results_report([result])
+    assert result_summary["retry_count"] == 2
+    assert result_summary["duration_ms"] >= 0
     assert [item.error_code for item in diagnostics] == [
         "TransientAnalysisError",
         "TransientAnalysisError",
@@ -266,6 +270,60 @@ def test_saved_report_is_not_reprocessed_when_cli_restarts(tmp_path, capsys):
     output = json.loads(capsys.readouterr().out)
     assert output["total"] == 0
     assert repository.get_report(job.job_id) == report_before
+    with repository._read() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM analysis_reports WHERE job_id = ?",
+            (job.job_id,),
+        ).fetchone()[0] == 1
+
+
+def test_cli_recovers_report_saved_before_success_acknowledgement(tmp_path, capsys):
+    database = tmp_path / "jobs.sqlite"
+    repository = SQLiteAnalysisRepository(database)
+    assignments = {"lab-1": {"title": "Lab 1", "allowed_templates": []}}
+    assignments_path = tmp_path / "assignments.json"
+    assignments_path.write_text(json.dumps(assignments), encoding="utf-8")
+    expected_config = configuration_hash(
+        {"analyzer_id": "length", "assignments": assignments}
+    )
+    job, _ = repository.enqueue(
+        _submission(),
+        "length",
+        expected_config,
+        "saved-before-ack-key",
+    )
+    repository.mark_running(job.job_id)
+
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute(
+            """
+            INSERT INTO analysis_reports (job_id, report_json, created_at)
+            VALUES (?, ?, '2026-12-14T00:00:00+00:00')
+            """,
+            (
+                job.job_id,
+                json.dumps(_report().as_dict(), ensure_ascii=False),
+            ),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    assert main(
+        [
+            "--db",
+            str(database),
+            "analyze",
+            "--assignments",
+            str(assignments_path),
+        ]
+    ) == 0
+    recovered = json.loads(capsys.readouterr().out)
+
+    assert recovered["recovered_jobs"][0]["status"] == "succeeded"
+    assert recovered["statuses"]["succeeded"] == 1
+    assert repository.get_report(job.job_id) == _report().as_dict()
     with repository._read() as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM analysis_reports WHERE job_id = ?",

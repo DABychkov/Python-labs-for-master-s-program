@@ -15,6 +15,7 @@ from .job_repository import IdempotencyConflict, SubmissionConflict
 from .jobs import AnalysisJob, DiagnosticReport, JobResult, JobStatus
 from .models import Submission
 from .parser import parse_submission
+from .teacher_decision import TeacherDecision, TeacherOutcome
 
 T = TypeVar("T")
 
@@ -243,6 +244,126 @@ class SQLiteAnalysisRepository:
                 for row in rows
             ]
 
+    def add_teacher_decision(
+        self,
+        report_id: str,
+        teacher_id: str,
+        outcome: TeacherOutcome | str,
+        rationale: str = "",
+    ) -> TeacherDecision:
+        decision = TeacherDecision(
+            report_id=report_id,
+            teacher_id=teacher_id,
+            outcome=TeacherOutcome(outcome),
+            rationale=rationale,
+        )
+
+        def operation(connection: sqlite3.Connection) -> TeacherDecision:
+            report = connection.execute(
+                "SELECT job_id FROM analysis_reports WHERE job_id = ?",
+                (report_id,),
+            ).fetchone()
+            if report is None:
+                raise KeyError(f"unknown analysis report: {report_id}")
+            connection.execute(
+                """
+                INSERT INTO teacher_decisions (
+                    decision_id, report_id, teacher_id, outcome, rationale,
+                    created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    decision.decision_id,
+                    decision.report_id,
+                    decision.teacher_id,
+                    decision.outcome.value,
+                    decision.rationale,
+                    decision.created_at.isoformat(),
+                ),
+            )
+            return decision
+
+        return self._write(operation)
+
+    def list_teacher_decisions(self, report_id: str) -> list[TeacherDecision]:
+        with self._read() as connection:
+            report = connection.execute(
+                "SELECT job_id FROM analysis_reports WHERE job_id = ?",
+                (report_id,),
+            ).fetchone()
+            if report is None:
+                raise KeyError(f"unknown analysis report: {report_id}")
+            rows = connection.execute(
+                """
+                SELECT decision_id, report_id, teacher_id, outcome, rationale,
+                       created_at
+                FROM teacher_decisions
+                WHERE report_id = ?
+                ORDER BY created_at, rowid
+                """,
+                (report_id,),
+            ).fetchall()
+            return [
+                TeacherDecision(
+                    decision_id=row["decision_id"],
+                    report_id=row["report_id"],
+                    teacher_id=row["teacher_id"],
+                    outcome=TeacherOutcome(row["outcome"]),
+                    rationale=row["rationale"],
+                    created_at=datetime.fromisoformat(row["created_at"]),
+                )
+                for row in rows
+            ]
+
+    def backup_to(self, backup_path: Path) -> Path:
+        destination_path = Path(backup_path)
+        if destination_path.resolve() == self.database_path.resolve():
+            raise ValueError("backup destination must differ from the database")
+        destination_path.parent.mkdir(parents=True, exist_ok=True)
+        destination = sqlite3.connect(str(destination_path))
+        try:
+            with self._read() as source:
+                source.backup(destination)
+        finally:
+            destination.close()
+        return destination_path
+
+    def restore_from(self, backup_path: Path) -> None:
+        source_path = Path(backup_path)
+        if source_path.resolve() == self.database_path.resolve():
+            raise ValueError("restore source must differ from the database")
+        if not source_path.is_file():
+            raise FileNotFoundError(f"SQLite backup does not exist: {source_path}")
+        source = sqlite3.connect(str(source_path))
+        try:
+            source.row_factory = sqlite3.Row
+            integrity = source.execute("PRAGMA integrity_check").fetchone()[0]
+            if integrity != "ok":
+                raise ValueError(f"SQLite backup is not healthy: {integrity}")
+            tables = {
+                row["name"]
+                for row in source.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            required_tables = {
+                "analysis_jobs",
+                "analysis_reports",
+                "submissions",
+                "teacher_decisions",
+                "diagnostic_reports",
+                "job_status_events",
+            }
+            if not required_tables.issubset(tables):
+                raise ValueError("SQLite backup does not contain the application schema")
+            destination = self._connect()
+            try:
+                source.backup(destination)
+            finally:
+                destination.close()
+        finally:
+            source.close()
+
     def recover_incomplete(self, max_attempts: int) -> list[AnalysisJob]:
         if max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
@@ -468,6 +589,16 @@ class SQLiteAnalysisRepository:
         CREATE TABLE IF NOT EXISTS analysis_reports (
             job_id TEXT PRIMARY KEY REFERENCES analysis_jobs(job_id),
             report_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS teacher_decisions (
+            decision_id TEXT PRIMARY KEY,
+            report_id TEXT NOT NULL REFERENCES analysis_reports(job_id),
+            teacher_id TEXT NOT NULL,
+            outcome TEXT NOT NULL CHECK (
+                outcome IN ('no_issue', 'needs_clarification', 'policy_violation')
+            ),
+            rationale TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS job_status_events (

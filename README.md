@@ -1,8 +1,6 @@
 # Система приёма лабораторных работ
 
-Этапы А и Б лабораторной работы 1, лабораторной работы 2 и этапы А и Б
-лабораторной работы 3, а также этап А лабораторной работы 4, траектория Python
-Core.
+Реализованы этапы А и Б лабораторных работ 1–4 по траектории Python Core.
 
 ## Что реализовано
 
@@ -32,6 +30,9 @@ Core.
 - этап А ЛР4: классификация ошибок анализатора, ограниченные повторы временных
   ошибок с backoff и jitter, SQLite-восстановление CLI-конвейера, отдельные
   диагностические отчёты и структурированные безопасные журналы.
+- этап Б ЛР4: ручные решения преподавателя отдельно от автоматических отчётов,
+  история решений в SQLite, выдача отчёта студенту, plugin-контракт и
+  резервное копирование/восстановление базы.
 
 ## Запуск
 
@@ -282,7 +283,7 @@ E:\clean_test\venv\lib\site-packages\lab_system\__init__.py
 python -m pytest -v
 ```
 Набор тестов покрывает этапы А и Б ЛР1, этапы А и Б ЛР2, этапы А и Б ЛР3 и
-этап А ЛР4.
+этапы А и Б ЛР4.
 Запустить его можно командой `python -m pytest -v`.
 
 - `Покрыто:` 
@@ -380,8 +381,8 @@ lab-jobs --db data\lab3.sqlite status
 lab-jobs --db data\lab3.sqlite report <job_id>
 ```
 
-Для повторной постановки после `failed` укажи исходный job id и обязательно
-новый ключ. Повтор допускается только для того же содержимого сдачи, анализатора
+Для повторной постановки после `failed` указывается исходный job id и новый
+ключ. Повтор допускается только для того же содержимого сдачи, анализатора
 и конфигурации; с этапа ЛР4А CLI отклоняет повтор permanent-ошибки и разрешает
 явный повтор только для временной диагностики (или старой задачи без диагностики):
 
@@ -395,7 +396,6 @@ lab-jobs --db data\lab3.sqlite submit submission.json `
 читают данные из БД независимо от процесса, который создал задачу; повторное
 открытие сохранённого отчёта после перезапуска поддерживается. Автоматическое восстановление задач, прерванных посреди CLI-обработки, не
 входило в этап ЛР3Б и добавлено отдельно как основное требование ЛР4А.
-Повтор SQLite-транзакций при конкурентной блокировке не реализован.
 In-memory batch из этапа А сохранён для совместимости:
 `lab-jobs submissions.jsonl ...` продолжает работать.
 
@@ -448,5 +448,130 @@ SQLite, ограничивает повторы временных сбоев и
 Acceptance-тесты этапа проверяют ограниченный retry/backoff/jitter,
 неповторение permanent-ошибки, изоляцию отказа plugin от других заданий,
 восстановление `running`-задачи, сохранение единственного итогового отчёта и
-отдельное хранение диагностики. Полный результат запуска тестов фиксируется
-только после проверки в рабочем Python-окружении.
+отдельное хранение диагностики.
+
+## Лабораторная работа 4, этап Б — ручная проверка и релиз
+
+### Решение преподавателя
+
+`TeacherDecision` хранится отдельно от автоматически сформированного
+`AnalysisReport`. Решение связано с каноническим отчётом по `report_id`
+(в SQLite-реализации он соответствует `job_id` успешного анализа) и содержит
+идентификатор преподавателя, исход, причину и время создания. Поддерживаются
+исходы `no_issue`, `needs_clarification` и `policy_violation`; для
+`policy_violation` обязательна непустая причина.
+
+Решения добавляются в историю, а не заменяют предыдущие: два решения по одному
+отчёту сохраняются как две отдельные записи. Анализатор не создаёт
+`TeacherDecision` автоматически. Репозиторий не позволяет записать решение для
+отсутствующего отчёта.
+
+Основные команды persistent CLI:
+
+```powershell
+lab-jobs --db data\lab4.sqlite submit submission.json `
+  --assignments assignments.json --analyzer length `
+  --idempotency-key release-request-001
+lab-jobs --db data\lab4.sqlite analyze --assignments assignments.json
+lab-jobs --db data\lab4.sqlite report <job_id>
+lab-jobs --db data\lab4.sqlite decision <job_id> `
+  --teacher-id teacher-01 --outcome needs_clarification `
+  --rationale "Уточнить источник цитаты."
+lab-jobs --db data\lab4.sqlite decisions <job_id>
+lab-jobs --db data\lab4.sqlite student-report <submission_id>
+```
+
+`student-report` формирует локальное представление отчётов и решений для
+указанного `submission_id`; диагностические записи в него не включаются.
+Команда не реализует аутентификацию или разграничение доступа: для
+защищённого доступа потребовался бы отдельный backend.
+
+### Plugin-контракт и SQLite backup/restore
+
+Публичный контракт `Analyzer` позволяет зарегистрировать дополнительный
+анализатор через `AnalyzerRegistry`, не добавляя ветвление в `AnalysisService`.
+Контрактный тест запускает plugin через executor и проверяет, что выполнение
+анализа само по себе не создаёт решение преподавателя.
+
+SQLite backup/restore переносит сохранённые результаты и историю решений:
+
+```powershell
+lab-jobs --db data\lab4.sqlite backup --to backups\lab4.sqlite
+lab-jobs --db data\restored.sqlite restore --from backups\lab4.sqlite
+lab-jobs --db data\restored.sqlite report <job_id>
+lab-jobs --db data\restored.sqlite decisions <job_id>
+```
+
+Restore заменяет целевую базу. Во время восстановления в неё не должны
+записывать другие процессы. Приёмочный тест проверяет, что после backup/restore
+восстанавливаются канонический отчёт и история решений.
+
+### Приёмочные проверки этапа
+
+В `tests/test_release.py` проверяются:
+
+- plugin-контракт и отсутствие автоматического `TeacherDecision`;
+- обязательная причина для `policy_violation`, добавление двух решений без
+  перезаписи истории и доступность истории в `student-report`;
+- отказ в добавлении решения без существующего канонического отчёта;
+- сохранение отчёта и решений после SQLite backup/restore.
+
+Подтверждённый прогон из консоли:
+
+```powershell
+python -m pytest tests\test_release.py tests\test_reliability.py tests\test_sqlite_repository.py -q
+# 19 passed in 1.88s
+python -m pytest -q
+# 75 passed in 9.64s
+python -m build --wheel --outdir dist
+# Successfully built lab_submission_system-1.0.0-py3-none-any.whl
+```
+
+Wheel 1.0.0 успешно собран и установлен в отдельное виртуальное окружение
+`E:\clean_test\.venv`, расположенное вне каталога исходников. Smoke-check
+подтвердил доступность обеих CLI-команд и импорт установленного пакета из
+`site-packages`.
+
+### Проверка установки wheel 1.0.0 в чистом окружении
+
+Предыдущий пример установки `0.1.0` подтверждает только раннюю версию пакета.
+Файл wheel не хранится в Git: правила `.gitignore` исключают каталоги `dist/`
+и файлы `*.whl`. После клонирования репозитория артефакт сначала собирается
+локально из исходников, затем устанавливается в отдельный venv.
+
+Команды выполняются в PowerShell из корня клонированного проекта:
+
+```powershell
+$projectRoot = (Get-Location).Path
+python -m pip install build
+python -m build --wheel --outdir (Join-Path $projectRoot "dist")
+$wheel = Join-Path $projectRoot "dist\lab_submission_system-1.0.0-py3-none-any.whl"
+$checkRoot = "E:\clean_test"
+New-Item -ItemType Directory -Force $checkRoot | Out-Null
+Set-Location $checkRoot
+python -m venv .venv-release
+.\.venv-release\Scripts\Activate.ps1
+python -m pip install $wheel
+python -m pip show lab-submission-system
+lab-import --help
+lab-jobs --help
+python -c "import lab_system; print(lab_system.__file__)"
+```
+
+Фактический результат проверки в `E:\clean_test`:
+
+```text
+Successfully installed lab-submission-system-1.0.0
+Name: lab-submission-system
+Version: 1.0.0
+Location: e:\clean_test\.venv\lib\site-packages
+
+lab-import --help: справка CLI выведена успешно
+lab-jobs --help: справка CLI и список persistent-команд выведены успешно
+
+python -c "import lab_system; print(lab_system.__file__)"
+E:\clean_test\.venv\lib\site-packages\lab_system\__init__.py
+```
+
+При повторении с командами выше путь импорта должен указывать на
+`E:\clean_test\.venv-release\Lib\site-packages\lab_system\__init__.py`.

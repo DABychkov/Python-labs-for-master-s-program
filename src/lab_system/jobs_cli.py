@@ -12,6 +12,7 @@ from typing import Sequence, TextIO
 from .analysis import Assignment
 from .jobs import (
     AnalysisJobExecutor,
+    JobResult,
     JobStatus,
     RetryPolicy,
     benchmark_execution,
@@ -20,6 +21,7 @@ from .jobs import (
 from .parser import parse_submission_line
 from .sqlite_repository import SQLiteAnalysisRepository
 from .sources import InMemoryAnalysisContext, JsonlSubmissionSource
+from .teacher_decision import TeacherOutcome
 
 
 def analyze_jsonl(
@@ -50,7 +52,19 @@ def analyze_jsonl(
 
 def main(argv: Sequence[str] | None = None, stdout: TextIO | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
-    commands = {"submit", "analyze", "status", "report", "diagnostics", "batch"}
+    commands = {
+        "submit",
+        "analyze",
+        "status",
+        "report",
+        "diagnostics",
+        "decision",
+        "decisions",
+        "student-report",
+        "backup",
+        "restore",
+        "batch",
+    }
     if not any(argument in commands for argument in arguments) and not any(
         argument in {"-h", "--help"} for argument in arguments
     ):
@@ -86,6 +100,43 @@ def main(argv: Sequence[str] | None = None, stdout: TextIO | None = None) -> int
     )
     diagnostics_parser.add_argument("job_id", nargs="?")
 
+    decision_parser = subparsers.add_parser(
+        "decision",
+        help="record a human teacher decision for a successful report",
+    )
+    decision_parser.add_argument("report_id")
+    decision_parser.add_argument("--teacher-id", required=True)
+    decision_parser.add_argument(
+        "--outcome",
+        required=True,
+        choices=[outcome.value for outcome in TeacherOutcome],
+    )
+    decision_parser.add_argument("--rationale", default="")
+
+    decisions_parser = subparsers.add_parser(
+        "decisions",
+        help="show the append-only teacher decision history for a report",
+    )
+    decisions_parser.add_argument("report_id")
+
+    student_report_parser = subparsers.add_parser(
+        "student-report",
+        help="show public reports and feedback for a submission ID",
+    )
+    student_report_parser.add_argument("submission_id")
+
+    backup_parser = subparsers.add_parser(
+        "backup",
+        help="create a consistent SQLite backup",
+    )
+    backup_parser.add_argument("--to", required=True, type=Path)
+
+    restore_parser = subparsers.add_parser(
+        "restore",
+        help="restore this database from a validated SQLite backup",
+    )
+    restore_parser.add_argument("--from", dest="backup_path", required=True, type=Path)
+
     batch_parser = subparsers.add_parser("batch", help="run an in-memory JSONL batch")
     batch_parser.add_argument("submissions", type=Path)
     batch_parser.add_argument("--assignments", type=Path, default=Path("assignments.json"))
@@ -118,6 +169,17 @@ def main(argv: Sequence[str] | None = None, stdout: TextIO | None = None) -> int
         result = _status(args, repository)
     elif args.command == "diagnostics":
         result = _diagnostics(args, repository)
+    elif args.command == "decision":
+        result = _teacher_decision(args, repository)
+    elif args.command == "decisions":
+        result = _teacher_decisions(args, repository)
+    elif args.command == "student-report":
+        result = _student_report(args, repository)
+    elif args.command == "backup":
+        result = {"backup_path": str(repository.backup_to(args.to))}
+    elif args.command == "restore":
+        repository.restore_from(args.backup_path)
+        result = {"restored_from": str(args.backup_path), "database": str(args.db)}
     else:
         result = _report(args, repository)
     print(json.dumps(result, ensure_ascii=False, indent=2), file=output)
@@ -278,6 +340,67 @@ def _diagnostics(
     }
 
 
+def _teacher_decision(
+    args: argparse.Namespace,
+    repository: SQLiteAnalysisRepository,
+) -> dict[str, object]:
+    decision = repository.add_teacher_decision(
+        report_id=args.report_id,
+        teacher_id=args.teacher_id,
+        outcome=args.outcome,
+        rationale=args.rationale,
+    )
+    return {
+        "decision": decision.as_dict(),
+        "history": [
+            item.as_dict()
+            for item in repository.list_teacher_decisions(args.report_id)
+        ],
+    }
+
+
+def _teacher_decisions(
+    args: argparse.Namespace,
+    repository: SQLiteAnalysisRepository,
+) -> dict[str, object]:
+    return {
+        "report_id": args.report_id,
+        "decisions": [
+            decision.as_dict()
+            for decision in repository.list_teacher_decisions(args.report_id)
+        ],
+    }
+
+
+def _student_report(
+    args: argparse.Namespace,
+    repository: SQLiteAnalysisRepository,
+) -> dict[str, object]:
+    repository.get_submission(args.submission_id)
+    reports = []
+    for job in repository.list_jobs():
+        if job.submission_id != args.submission_id or job.status != JobStatus.SUCCEEDED:
+            continue
+        result = repository.get_result(job.job_id)
+        if result.report is None:
+            continue
+        reports.append(
+            {
+                "report_id": job.job_id,
+                "report": result.report.as_dict(),
+                "teacher_decisions": [
+                    decision.as_dict()
+                    for decision in repository.list_teacher_decisions(job.job_id)
+                ],
+            }
+        )
+    if not reports:
+        raise ValueError(
+            f"submission has no successful analysis report: {args.submission_id}"
+        )
+    return {"submission_id": args.submission_id, "reports": reports}
+
+
 def _load_context(
     assignments_path: Path,
 ) -> tuple[InMemoryAnalysisContext, dict[str, object]]:
@@ -315,14 +438,26 @@ def _configuration_hash(
     return configuration_hash({"analyzer_id": analyzer_id, "assignments": assignments})
 
 
-def _results_report(results: list[object]) -> dict[str, object]:
+def _results_report(results: list[JobResult]) -> dict[str, object]:
     counts = Counter(result.job.status.value for result in results)
+    duration_ms = sum(
+        (result.job.finished_at - result.job.started_at).total_seconds() * 1000
+        for result in results
+        if result.job.started_at is not None and result.job.finished_at is not None
+    )
+    retry_count = sum(
+        max(0, result.job.attempt_no - 1)
+        + max(0, result.job.execution_attempt - 1)
+        for result in results
+    )
     return {
         "total": len(results),
         "statuses": {
             status.value: counts.get(status.value, 0)
             for status in JobStatus
         },
+        "duration_ms": duration_ms,
+        "retry_count": retry_count,
         "jobs": [result.as_dict() for result in results],
     }
 
